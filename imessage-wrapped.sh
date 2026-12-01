@@ -23,7 +23,7 @@ NC='\033[0m'
 
 # Database paths
 IMESSAGE_DB="$HOME/Library/Messages/chat.db"
-ADDRESSBOOK_DB=$(find "$HOME/Library/Application Support/AddressBook" -name "AddressBook-v22.abcddb" 2>/dev/null | head -1)
+ADDRESSBOOK_DB=$(find "$HOME/Library/Application Support/AddressBook" -name "AddressBook-v*.abcddb" 2>/dev/null | sort -V | tail -1)
 
 # Default year (can be overridden with --year)
 YEAR=2025
@@ -237,6 +237,53 @@ get_contact_name() {
     fi
 }
 
+# Escape single quotes for safe embedding in sqlite string literals.
+escape_sql_string() {
+    echo "$1" | sed "s/'/''/g"
+}
+
+# Normalize phone-like strings down to digits only.
+normalize_phone() {
+    echo "$1" | tr -cd '0-9'
+}
+
+find_handle_ids_by_identifier() {
+    local identifier="$1"
+    local escaped_identifier
+    escaped_identifier=$(escape_sql_string "$identifier")
+
+    if [[ "$identifier" == *"@"* ]]; then
+        sqlite3 "$IMESSAGE_DB" "
+            SELECT id FROM handle
+            WHERE LOWER(id) = LOWER('$escaped_identifier')
+               OR LOWER(id) LIKE '%' || LOWER('$escaped_identifier') || '%';
+        " 2>/dev/null
+        return
+    fi
+
+    local normalized_identifier
+    normalized_identifier=$(normalize_phone "$identifier")
+
+    if [ -z "$normalized_identifier" ]; then
+        sqlite3 "$IMESSAGE_DB" "
+            SELECT id FROM handle
+            WHERE id LIKE '%' || '$escaped_identifier' || '%';
+        " 2>/dev/null
+        return
+    fi
+
+    local last10="$normalized_identifier"
+    if [ ${#normalized_identifier} -gt 10 ]; then
+        last10="${normalized_identifier: -10}"
+    fi
+
+    sqlite3 "$IMESSAGE_DB" "
+        SELECT id FROM handle
+        WHERE REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(id, '+', ''), ' ', ''), '-', ''), '(', ''), ')', ''), '.', '') LIKE '%' || '$normalized_identifier' || '%'
+           OR REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(id, '+', ''), ' ', ''), '-', ''), '(', ''), ')', ''), '.', '') LIKE '%' || '$last10' || '%';
+    " 2>/dev/null
+}
+
 # ═══════════════════════════════════════════════════════════════════════════
 # LIST MODE: Show groups or contacts
 # ═══════════════════════════════════════════════════════════════════════════
@@ -382,16 +429,16 @@ else
     # Check if it's a phone number or email
     if [[ "$TARGET" =~ ^[+0-9] ]] || [[ "$TARGET" =~ @ ]]; then
         # Direct identifier
-        HANDLE_IDS=$(sqlite3 "$IMESSAGE_DB" "
-            SELECT id FROM handle WHERE id LIKE '%$(echo "$TARGET" | sed "s/+/%/g")%';
-        " 2>/dev/null)
+        HANDLE_IDS=$(find_handle_ids_by_identifier "$TARGET")
     else
-        # It's a name - search the contact cache (fuzzy)
-        CONTACT_IDENTIFIER=$(grep -i "$TARGET" "$CONTACT_CACHE" 2>/dev/null | head -1 | cut -d'|' -f2)
-        if [ -n "$CONTACT_IDENTIFIER" ]; then
-            HANDLE_IDS=$(sqlite3 "$IMESSAGE_DB" "
-                SELECT id FROM handle WHERE id LIKE '%$CONTACT_IDENTIFIER%';
-            " 2>/dev/null)
+        # It's a name - search all matching contact identifiers (fuzzy)
+        CONTACT_IDENTIFIERS=$(grep -iF "$TARGET" "$CONTACT_CACHE" 2>/dev/null | cut -d'|' -f2 | sed '/^[[:space:]]*$/d' | sort -u)
+
+        if [ -n "$CONTACT_IDENTIFIERS" ]; then
+            HANDLE_IDS=$(while IFS= read -r contact_identifier; do
+                [ -z "$contact_identifier" ] && continue
+                find_handle_ids_by_identifier "$contact_identifier"
+            done <<< "$CONTACT_IDENTIFIERS" | sort -u)
         fi
     fi
 
@@ -559,16 +606,98 @@ BUSIEST_DAY_NAME="${DAYS[$BUSIEST_DOW]}"
 if [ "$MODE" = "group" ] || [ "$MODE" = "all" ]; then
     TOP_TALKERS=$(sqlite3 "$IMESSAGE_DB" "
         SELECT
-            CASE WHEN m.is_from_me = 1 THEN 'YOU' ELSE h.id END as person,
+            h.id as person,
             COUNT(*) as cnt
         FROM message m
-        LEFT JOIN handle h ON m.handle_id = h.ROWID
+        JOIN handle h ON m.handle_id = h.ROWID
         $([ "$MODE" = "group" ] && echo "JOIN chat_message_join cmj ON m.ROWID = cmj.message_id JOIN chat c ON cmj.chat_id = c.ROWID")
         WHERE $WHERE_CLAUSE
+          AND m.is_from_me = 0
+          AND h.id IS NOT NULL
         GROUP BY person
         ORDER BY cnt DESC
         LIMIT 10;
     ")
+fi
+
+# Personal stats (used in a dedicated "Your Activity" slide)
+YOUR_REACTIONS_SENT=$(sqlite3 "$IMESSAGE_DB" "SELECT COUNT(*) $BASE_FROM WHERE $WHERE_CLAUSE AND m.is_from_me = 1 AND m.associated_message_type BETWEEN 2000 AND 2005;")
+YOUR_REACTIONS_SENT=${YOUR_REACTIONS_SENT:-0}
+
+if [ "$MODE" = "group" ]; then
+    YOUR_TOP_REACTED_ROW=$(sqlite3 "$IMESSAGE_DB" "
+        SELECT
+            REPLACE(REPLACE(orig.text, '\"', ''), \"'\", ''),
+            COUNT(*) as reaction_count
+        FROM message react
+        JOIN chat_message_join cmj ON react.ROWID = cmj.message_id
+        JOIN chat c ON cmj.chat_id = c.ROWID
+        JOIN message orig ON orig.guid = SUBSTR(react.associated_message_guid, INSTR(react.associated_message_guid, ':') + 3)
+                          OR orig.guid = SUBSTR(react.associated_message_guid, INSTR(react.associated_message_guid, ':') + 1)
+                          OR orig.guid = react.associated_message_guid
+        WHERE c.chat_identifier = '$CHAT_ID'
+          AND react.date/1000000000 >= $START_YEAR
+          AND react.date/1000000000 < $END_YEAR
+          AND react.associated_message_type BETWEEN 2000 AND 2005
+          AND orig.is_from_me = 1
+          AND orig.text IS NOT NULL
+          AND LENGTH(orig.text) > 0
+        GROUP BY orig.guid
+        ORDER BY reaction_count DESC
+        LIMIT 1;
+    " 2>/dev/null)
+elif [ "$MODE" = "all" ]; then
+    YOUR_TOP_REACTED_ROW=$(sqlite3 "$IMESSAGE_DB" "
+        SELECT
+            REPLACE(REPLACE(orig.text, '\"', ''), \"'\", ''),
+            COUNT(*) as reaction_count
+        FROM message react
+        JOIN message orig ON orig.guid = SUBSTR(react.associated_message_guid, INSTR(react.associated_message_guid, ':') + 3)
+                          OR orig.guid = SUBSTR(react.associated_message_guid, INSTR(react.associated_message_guid, ':') + 1)
+                          OR orig.guid = react.associated_message_guid
+        WHERE react.date/1000000000 >= $START_YEAR
+          AND react.date/1000000000 < $END_YEAR
+          AND react.associated_message_type BETWEEN 2000 AND 2005
+          AND orig.is_from_me = 1
+          AND orig.text IS NOT NULL
+          AND LENGTH(orig.text) > 0
+        GROUP BY orig.guid
+        ORDER BY reaction_count DESC
+        LIMIT 1;
+    " 2>/dev/null)
+else
+    YOUR_TOP_REACTED_ROW=$(sqlite3 "$IMESSAGE_DB" "
+        SELECT
+            REPLACE(REPLACE(orig.text, '\"', ''), \"'\", ''),
+            COUNT(*) as reaction_count
+        FROM message react
+        LEFT JOIN handle h ON react.handle_id = h.ROWID
+        JOIN message orig ON orig.guid = SUBSTR(react.associated_message_guid, INSTR(react.associated_message_guid, ':') + 3)
+                          OR orig.guid = SUBSTR(react.associated_message_guid, INSTR(react.associated_message_guid, ':') + 1)
+                          OR orig.guid = react.associated_message_guid
+        WHERE h.id IN ($HANDLE_SQL)
+          AND react.date/1000000000 >= $START_YEAR
+          AND react.date/1000000000 < $END_YEAR
+          AND react.associated_message_type BETWEEN 2000 AND 2005
+          AND orig.is_from_me = 1
+          AND orig.text IS NOT NULL
+          AND LENGTH(orig.text) > 0
+        GROUP BY orig.guid
+        ORDER BY reaction_count DESC
+        LIMIT 1;
+    " 2>/dev/null)
+fi
+
+YOUR_TOP_REACTED_TEXT=$(echo "$YOUR_TOP_REACTED_ROW" | cut -d'|' -f1)
+YOUR_TOP_REACTED_COUNT=$(echo "$YOUR_TOP_REACTED_ROW" | cut -d'|' -f2)
+YOUR_TOP_REACTED_COUNT=${YOUR_TOP_REACTED_COUNT:-0}
+
+if [ -z "$YOUR_TOP_REACTED_TEXT" ]; then
+    YOUR_TOP_REACTED_TEXT="No reacted message found this year."
+fi
+
+if [ ${#YOUR_TOP_REACTED_TEXT} -gt 120 ]; then
+    YOUR_TOP_REACTED_TEXT="${YOUR_TOP_REACTED_TEXT:0:117}..."
 fi
 
 # Top laugh react receivers (for group mode)
@@ -602,11 +731,14 @@ fi
 SWEET_MESSAGES=$(sqlite3 "$IMESSAGE_DB" "
     SELECT
         m.is_from_me,
+        h.id,
         REPLACE(REPLACE(m.text, '\"', ''), \"'\", '')
-    $BASE_FROM
+    FROM message m
+    LEFT JOIN handle h ON m.handle_id = h.ROWID
+    $([ "$MODE" = "group" ] && echo "JOIN chat_message_join cmj ON m.ROWID = cmj.message_id JOIN chat c ON cmj.chat_id = c.ROWID")
     WHERE $WHERE_CLAUSE
       AND m.text IS NOT NULL
-      AND (LOWER(m.text) LIKE '%love you%' OR LOWER(m.text) LIKE '%miss you%' OR LOWER(m.text) LIKE '%thank you%')
+      AND (LOWER(m.text) LIKE '%lo%ve yo%u%' OR LOWER(m.text) LIKE '%miss yo%u%' OR LOWER(m.text) LIKE '%thank yo%u%' OR LOWER(m.text) LIKE '%thank %u%')
       AND LENGTH(m.text) < 100
     ORDER BY RANDOM()
     LIMIT 3;
@@ -615,11 +747,14 @@ SWEET_MESSAGES=$(sqlite3 "$IMESSAGE_DB" "
 RANDOM_MESSAGES=$(sqlite3 "$IMESSAGE_DB" "
     SELECT
         m.is_from_me,
+        h.id,
         REPLACE(REPLACE(m.text, '\"', ''), \"'\", '')
-    $BASE_FROM
+    FROM message m
+    LEFT JOIN handle h ON m.handle_id = h.ROWID
+    $([ "$MODE" = "group" ] && echo "JOIN chat_message_join cmj ON m.ROWID = cmj.message_id JOIN chat c ON cmj.chat_id = c.ROWID")
     WHERE $WHERE_CLAUSE
       AND m.text IS NOT NULL
-      AND LENGTH(m.text) BETWEEN 15 AND 100
+      AND LENGTH(m.text) BETWEEN 10 AND 800
       AND m.text NOT LIKE '%http%'
       AND m.text NOT LIKE '%Loved%'
       AND m.text NOT LIKE '%Liked%'
@@ -841,13 +976,17 @@ fi
 
 # Build sweet messages HTML
 SWEET_HTML=""
-while IFS='|' read -r is_from_me text; do
+while IFS='|' read -r is_from_me sender_handle text; do
     if [ -n "$text" ]; then
         if [ "$is_from_me" = "1" ]; then
             SENDER="$YOUR_NAME"
             CLASS="you"
         else
-            SENDER="${CONTACT_NAME}"
+            if [ -n "$sender_handle" ]; then
+                SENDER=$(get_contact_name "$sender_handle")
+            else
+                SENDER="${CONTACT_NAME}"
+            fi
             CLASS="them"
         fi
         SWEET_HTML="$SWEET_HTML<div class=\"message-card\"><div class=\"message-sender $CLASS\">$SENDER</div><div class=\"message-text\">\"$text\"</div></div>"
@@ -856,13 +995,17 @@ done <<< "$SWEET_MESSAGES"
 
 # Build random messages HTML
 RANDOM_HTML=""
-while IFS='|' read -r is_from_me text; do
+while IFS='|' read -r is_from_me sender_handle text; do
     if [ -n "$text" ]; then
         if [ "$is_from_me" = "1" ]; then
             SENDER="$YOUR_NAME"
             CLASS="you"
         else
-            SENDER="${CONTACT_NAME}"
+            if [ -n "$sender_handle" ]; then
+                SENDER=$(get_contact_name "$sender_handle")
+            else
+                SENDER="${CONTACT_NAME}"
+            fi
             CLASS="them"
         fi
         RANDOM_HTML="$RANDOM_HTML<div class=\"message-card\"><div class=\"message-sender $CLASS\">$SENDER</div><div class=\"message-text\">\"$text\"</div></div>"
@@ -1505,7 +1648,7 @@ cat > "$OUTPUT_FILE" << 'HTMLEOF'
     </style>
 </head>
 <body>
-    <div class="wrapped-container" onclick="nextSlide()">
+    <div class="wrapped-container" onclick="handleContainerClick(event)">
 HTMLEOF
 
 # Determine intro subtitle based on mode
@@ -1539,6 +1682,27 @@ EOF
 # Add leaderboard for group/all mode
 SLIDE_NUM=2
 if [ "$MODE" = "group" ] || [ "$MODE" = "all" ]; then
+cat >> "$OUTPUT_FILE" << EOF
+
+        <!-- Slide: Your Activity -->
+        <div class="slide slide-stats" data-slide="$SLIDE_NUM">
+            <div class="pre-title">YOUR ACTIVITY</div>
+            <div class="title">By the Numbers</div>
+            <div class="stat-row">
+                <div class="fun-stat">
+                    <div class="fun-stat-value">$(printf "%'d" $YOUR_MESSAGES)</div>
+                    <div class="fun-stat-label">texts sent</div>
+                </div>
+                <div class="fun-stat">
+                    <div class="fun-stat-value">$(printf "%'d" $YOUR_REACTIONS_SENT)</div>
+                    <div class="fun-stat-label">reactions sent</div>
+                </div>
+            </div>
+        </div>
+
+EOF
+SLIDE_NUM=$((SLIDE_NUM + 1))
+
 cat >> "$OUTPUT_FILE" << EOF
 
         <!-- Slide: Leaderboard -->
@@ -1839,6 +2003,15 @@ cat >> "$OUTPUT_FILE" << EOF
         function prevSlide(event) {
             event?.stopPropagation();
             if (currentSlide > 0) goToSlide(currentSlide - 1);
+        }
+
+        function handleContainerClick(event) {
+            const half = window.innerWidth / 2;
+            if (event.clientX < half) {
+                prevSlide(event);
+            } else {
+                nextSlide(event);
+            }
         }
 
         document.addEventListener('keydown', (e) => {
