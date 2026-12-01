@@ -738,7 +738,7 @@ SWEET_MESSAGES=$(sqlite3 "$IMESSAGE_DB" "
     $([ "$MODE" = "group" ] && echo "JOIN chat_message_join cmj ON m.ROWID = cmj.message_id JOIN chat c ON cmj.chat_id = c.ROWID")
     WHERE $WHERE_CLAUSE
       AND m.text IS NOT NULL
-      AND (LOWER(m.text) LIKE '%lo%ve yo%u%' OR LOWER(m.text) LIKE '%miss yo%u%' OR LOWER(m.text) LIKE '%thank yo%u%' OR LOWER(m.text) LIKE '%thank %u%')
+      AND (LOWER(m.text) LIKE '%lo%v%e yo%u%' OR LOWER(m.text) LIKE '%miss yo%u%' OR LOWER(m.text) LIKE '%thank yo%u%' OR LOWER(m.text) LIKE '%thank %u%')
       AND LENGTH(m.text) < 100
     ORDER BY RANDOM()
     LIMIT 3;
